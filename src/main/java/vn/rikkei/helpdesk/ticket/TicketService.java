@@ -1,6 +1,9 @@
 package vn.rikkei.helpdesk.ticket;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.data.domain.PageRequest;
@@ -23,6 +26,15 @@ public class TicketService {
             "IN_PROGRESS", List.of("RESOLVED"),
             "RESOLVED", List.of("CLOSED", "IN_PROGRESS"),
             "CLOSED", List.of());
+
+    static final Map<String, Long> SLA_HOURS = Map.of(
+            "URGENT", 4L,
+            "HIGH", 24L,
+            "MEDIUM", 72L,
+            "LOW", 168L);
+
+    static final List<String> STATUSES = List.of("OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED");
+    static final List<String> PRIORITIES = List.of("LOW", "MEDIUM", "HIGH", "URGENT");
 
     private final TicketRepository ticketRepository;
 
@@ -69,6 +81,70 @@ public class TicketService {
             t.setResolvedAt(null);
         }
         return TicketResponse.from(t);
+    }
+
+    public TicketResponse assign(Long id, String assignee) {
+        Ticket t = tim(id);
+        if ("RESOLVED".equals(t.getStatus()) || "CLOSED".equals(t.getStatus())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "INVALID_STATE",
+                    "Không thể phân công ticket ở trạng thái " + t.getStatus());
+        }
+        if ("OPEN".equals(t.getStatus())) {
+            t.setStatus("IN_PROGRESS");
+        }
+        t.setAssignee(assignee.trim().toLowerCase());
+        return TicketResponse.from(t);
+    }
+
+    @Transactional(readOnly = true)
+    public List<SlaBreachResponse> findSlaBreaches() {
+        LocalDateTime now = LocalDateTime.now();
+        return ticketRepository.findByStatusIn(List.of("OPEN", "IN_PROGRESS")).stream()
+                .map(t -> toSlaBreach(t, now))
+                .filter(r -> r != null && r.hoursOpen() > r.slaHours())
+                .sorted(Comparator.comparingLong((SlaBreachResponse r) -> r.hoursOpen() - r.slaHours())
+                        .reversed()
+                        .thenComparingLong(SlaBreachResponse::id))
+                .toList();
+    }
+
+    private SlaBreachResponse toSlaBreach(Ticket t, LocalDateTime now) {
+        Long slaHours = SLA_HOURS.get(t.getPriority());
+        if (slaHours == null || t.getCreatedAt() == null) {
+            return null;
+        }
+        long hoursOpen = Duration.between(t.getCreatedAt(), now).toHours();
+        return new SlaBreachResponse(
+                t.getId(),
+                t.getSubject(),
+                t.getPriority(),
+                t.getStatus(),
+                t.getCreatedAt(),
+                hoursOpen,
+                slaHours);
+    }
+
+    @Transactional(readOnly = true)
+    public TicketStatsResponse getStats() {
+        long total = ticketRepository.count();
+        Map<String, Long> byStatus = buildCounts(STATUSES, ticketRepository.countByStatus());
+        Map<String, Long> byPriority = buildCounts(PRIORITIES, ticketRepository.countByPriority());
+        return new TicketStatsResponse(total, byStatus, byPriority);
+    }
+
+    private Map<String, Long> buildCounts(List<String> keys, List<Object[]> rows) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        for (String key : keys) {
+            counts.put(key, 0L);
+        }
+        for (Object[] row : rows) {
+            String key = (String) row[0];
+            long count = ((Number) row[1]).longValue();
+            if (key != null && counts.containsKey(key)) {
+                counts.put(key, count);
+            }
+        }
+        return counts;
     }
 
     Ticket tim(Long id) {
